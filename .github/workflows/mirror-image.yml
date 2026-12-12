@@ -1,0 +1,68 @@
+name: mirror-image
+
+# Copies one outside image (museum, Wikimedia, ...) into this repo so blog posts
+# link to raw.githubusercontent.com instead of hotlinking the museum site.
+# Started by tools/blog_figures.py (history-makers-company) with gh api ... /dispatches.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Direct https link to the image"
+        required: true
+      path:
+        description: "Where to save it, e.g. figures/sameera-moussa.jpg"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-image
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download, check and save
+        env:
+          SRC_URL: ${{ inputs.url }}
+          DEST: ${{ inputs.path }}
+        run: |
+          set -euo pipefail
+          # only figures/<slug>.jpg or cards/<slug>.jpg, nothing else
+          if ! [[ "$DEST" =~ ^(figures|cards)/[a-z0-9][a-z0-9._-]*\.jpg$ ]]; then echo "bad path: $DEST"; exit 1; fi
+          if ! [[ "$SRC_URL" =~ ^https:// ]]; then echo "url must be https"; exit 1; fi
+          curl -fsSL --max-time 60 --max-filesize 20000000 \
+            -A "Mozilla/5.0 (history-makers-images mirror)" -o /tmp/src "$SRC_URL"
+          python3 -m pip install --quiet pillow
+          python3 - <<'PY'
+          import os
+          from PIL import Image
+          im = Image.open("/tmp/src")          # fails on HTML error pages, empty files, etc.
+          im.load()
+          w, h = im.size
+          if w < 300 or h < 200:
+              raise SystemExit(f"image too small: {w}x{h}")
+          if im.mode not in ("RGB", "L"):
+              im = im.convert("RGB")
+          if w > 1400:
+              im = im.resize((1400, round(h * 1400 / w)))
+          dest = os.environ["DEST"]
+          os.makedirs(os.path.dirname(dest), exist_ok=True)
+          im.save(dest, "JPEG", quality=88, optimize=True)
+          print("saved", dest, im.size, os.path.getsize(dest), "bytes")
+          PY
+      - name: Commit
+        env:
+          DEST: ${{ inputs.path }}
+        run: |
+          git config user.name "image-mirror-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$DEST"
+          if git diff --cached --quiet; then echo "no change"; exit 0; fi
+          git commit -m "mirror: $DEST"
+          for i in 1 2 3; do git pull --rebase -q && git push && exit 0; sleep 5; done
+          exit 1
